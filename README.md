@@ -54,7 +54,8 @@ The optional local date and time bounds are inclusive. Exact subjects are
 case-sensitive. Partial subjects use case-insensitive substring matching.
 The optional sender is an SMTP address. An empty list means no matches.
 Two references indicate a tie for newest. Each reference holds entry ID,
-store ID and received time. Use extract_saved_attachment(archive, name, destination)
+store ID, received time and the full original subject, even on partial matches.
+Use `extract_saved_attachment(archive, name, destination)`
 to save a unique file from a native MSG with Outlook. It returns the count
 of matching names and writes only when that count is one.
 

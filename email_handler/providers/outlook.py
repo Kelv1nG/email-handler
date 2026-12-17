@@ -36,6 +36,7 @@ class MessageReference:
     entry_id: str
     store_id: str
     received_time: datetime
+    subject: str = ""
 
 
 class SenderLookupError(RuntimeError):
@@ -686,11 +687,12 @@ class OutlookProvider:
                 break
             if end and local > end:
                 continue
-            if not self._matches_keywords((item.Subject or "").strip(), subjects, exact_match):
+            subject = item.Subject or ""
+            if not self._matches_keywords(subject.strip(), subjects, exact_match):
                 continue
             if sender and self._smtp_address(item).casefold() != sender.strip().casefold():
                 continue
-            matches.append(MessageReference(item.EntryID, target.StoreID, received))
+            matches.append(MessageReference(item.EntryID, target.StoreID, received, subject))
             if len(matches) == 2:
                 break
         return matches

@@ -66,6 +66,7 @@ def test_partial_search_returns_ties_and_respects_inclusive_bounds():
     )
     assert "[Subject]" not in items.query
     assert [r.received_time.hour for r in result] == [9, 9]
+    assert [r.subject for r in result] == ["Sales May", "Final SALES"]
 
 
 def test_exact_search_rechecks_case_and_never_treats_read_errors_as_misses():
