@@ -1,7 +1,8 @@
 """Outlook email provider implementation."""
 
 from collections import defaultdict
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 import tempfile
@@ -28,6 +29,17 @@ from email_handler.utils.dates import format_outlook_date
 # Reference: https://docs.microsoft.com/en-us/office/client-developer/outlook/pia/
 OL_MAIL_CLASS = 43  # olMail - represents a mail message item
 OL_MSG_UNICODE = 9  # olMSGUnicode - Outlook Unicode message format
+
+
+@dataclass(frozen=True)
+class MessageReference:
+    entry_id: str
+    store_id: str
+    received_time: datetime
+
+
+class SenderLookupError(RuntimeError):
+    """Outlook could not resolve the sender's SMTP address."""
 
 
 class OutlookProvider:
@@ -270,6 +282,18 @@ class OutlookProvider:
         save_path: str | Path,
     ) -> Path:
         """Save one cached live Outlook message as a Unicode MSG file."""
+        destination = self._msg_destination(save_path)
+        message = self._message_cache.get(self._get_cache_key(email_record))
+        if message is None:
+            raise EmailNotInCacheError(
+                f"Email record for '{email_record.subject}' not found in cache. "
+                "Make sure to call filter_emails() first."
+            )
+
+        return self._save_native(message, destination, email_record.subject)
+
+    @staticmethod
+    def _msg_destination(save_path: str | Path) -> Path:
         destination = Path(save_path)
         if destination.suffix.casefold() != ".msg":
             raise InvalidSavePathError(
@@ -282,19 +306,15 @@ class OutlookProvider:
             )
         if destination.exists():
             raise FileExistsError(destination)
+        return destination
 
-        message = self._message_cache.get(self._get_cache_key(email_record))
-        if message is None:
-            raise EmailNotInCacheError(
-                f"Email record for '{email_record.subject}' not found in cache. "
-                "Make sure to call filter_emails() first."
-            )
-
+    @staticmethod
+    def _save_native(message: Any, destination: Path, label: str = 'Outlook message') -> Path:
         try:
             message.SaveAs(str(destination), OL_MSG_UNICODE)
         except Exception as exc:
             raise MessageSaveError(
-                f"Failed to save '{email_record.subject}' "
+                f"Failed to save '{label}' "
                 f"to '{destination}': {exc}"
             ) from exc
         return destination
@@ -598,22 +618,7 @@ class OutlookProvider:
             List of EmailRecord objects matching the filters.
         """
         folder = self._get_folder(folder_name)
-        messages = folder.Items
-        messages.Sort("[ReceivedTime]", True)
-
-        # Build server-side restriction: date range always works;
-        # keyword exact match uses [Subject] = "..." (also valid server-side);
-        # substring keyword search is not supported by Restrict() and must be client-side.
-        restrictions = []
-        if exact_match and keywords:
-            restrictions.append(self._build_keyword_restriction(keywords))
-        if date_from is not None or date_to is not None:
-            restrictions.append(self._build_date_restriction(date_from, date_to))
-
-        if restrictions:
-            combined = " AND ".join(restrictions)
-            print(f"Outlook restriction: {combined}")
-            messages = messages.Restrict(combined)
+        messages = self._restricted_items(folder, keywords, exact_match, date_from, date_to)
 
         results: list[EmailRecord] = []
         for message in messages:
@@ -637,6 +642,83 @@ class OutlookProvider:
             results.append(email_record)
 
         return results
+
+    def _restricted_items(self, folder, keywords, exact_match, date_from, date_to):
+        messages = folder.Items
+        restrictions = []
+        if exact_match and keywords:
+            restrictions.append(f"({self._build_keyword_restriction(keywords)})")
+        if bounds := self._build_date_restriction(date_from, date_to):
+            restrictions.append(bounds)
+        if restrictions:
+            messages = messages.Restrict(" AND ".join(restrictions))
+        # Restrict creates a new collection. Sort the collection we actually read.
+        messages.Sort("[ReceivedTime]", True)
+        return messages
+
+    def latest_messages(
+        self, *, folder: str, subjects: list[str], exact_match: bool = True,
+        date_from: datetime | None = None, date_to: datetime | None = None,
+        sender: str | None = None,
+    ) -> list[MessageReference]:
+        """Return the newest match or two tied matches, without loading content.
+
+        Bounds use Outlook local wall time. Recheck them at full precision
+        because Outlook restrictions use minute precision.
+        """
+        if not subjects or any(not subject.strip() for subject in subjects):
+            raise ValueError("Provide at least one nonempty subject")
+        start = date_from.replace(tzinfo=None) if date_from else None
+        end = date_to.replace(tzinfo=None) if date_to else None
+        if start and end and start > end:
+            raise ValueError("Start date must not follow end date")
+        target = self._get_folder(folder)
+        items = self._restricted_items(target, subjects, exact_match, start, end)
+        matches = []
+        for item in items:
+            if item.Class != OL_MAIL_CLASS:
+                continue
+            received = item.ReceivedTime
+            if matches and received < matches[0].received_time:
+                break
+            local = received.replace(tzinfo=None)
+            if start and local < start:
+                break
+            if end and local > end:
+                continue
+            if not self._matches_keywords((item.Subject or "").strip(), subjects, exact_match):
+                continue
+            if sender and self._smtp_address(item).casefold() != sender.strip().casefold():
+                continue
+            matches.append(MessageReference(item.EntryID, target.StoreID, received))
+            if len(matches) == 2:
+                break
+        return matches
+
+    @staticmethod
+    def _smtp_address(item) -> str:
+        try:
+            if item.SenderEmailType == "EX":
+                entry = item.Sender
+                exchange = entry.GetExchangeUser() or entry.GetExchangeDistributionList()
+                return exchange.PrimarySmtpAddress.strip()
+            return item.SenderEmailAddress.strip()
+        except Exception as exc:
+            raise SenderLookupError("Cannot resolve sender SMTP address") from exc
+
+    def save_message_by_id(self, reference: MessageReference, save_path: str | Path) -> Path:
+        """Save a lightweight search result, including from another provider session."""
+        destination = self._msg_destination(save_path)
+        message = self.namespace.GetItemFromID(reference.entry_id, reference.store_id)
+        return self._save_native(message, destination)
+
+    def extract_saved_attachment(self, archive: str | Path, name: str, destination: str | Path) -> int:
+        """Extract only a unique matching attachment from a saved native message."""
+        message = self.namespace.OpenSharedItem(str(archive))
+        matches = [a for a in message.Attachments if a.FileName.casefold() == name.casefold()]
+        if len(matches) == 1:
+            matches[0].SaveAsFile(str(destination))
+        return len(matches)
 
     def _build_keyword_restriction(self, keywords: list[str]) -> str:
         """Build Outlook restriction string for exact subject match (OR logic).
@@ -675,8 +757,12 @@ class OutlookProvider:
             formatted = format_outlook_date(date_from)
             conditions.append(f"[ReceivedTime] >= '{formatted}'")
         if date_to is not None:
-            formatted = format_outlook_date(date_to)
-            conditions.append(f"[ReceivedTime] <= '{formatted}'")
+            # Round outward to include the entire final minute. Both search
+            # paths also check the exact end timestamp after restriction.
+            upper = date_to.replace(second=0, microsecond=0)
+            if upper < datetime.max.replace(tzinfo=upper.tzinfo, second=0, microsecond=0):
+                formatted = format_outlook_date(upper + timedelta(minutes=1))
+                conditions.append(f"[ReceivedTime] < '{formatted}'")
         return " AND ".join(conditions) if conditions else ""
 
     def _get_folder(self, folder_name: str) -> Any:
@@ -692,6 +778,7 @@ class OutlookProvider:
         Raises:
             ValueError: If folder does not exist.
         """
+        folder_name = folder_name.replace("\\", "/")
         inbox = self.namespace.GetDefaultFolder(6)  # 6 = olFolderInbox
 
         # Handle nested folder paths (e.g., "Inbox/ort" or "ort")

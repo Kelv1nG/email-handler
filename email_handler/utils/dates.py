@@ -12,4 +12,4 @@ def format_outlook_date(date: datetime) -> str:
     Returns:
         Formatted date string for Outlook queries.
     """
-    return date.strftime("%m/%d/%Y %H:%M %p")
+    return date.strftime("%m/%d/%Y %I:%M %p")
