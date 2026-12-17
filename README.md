@@ -1,6 +1,6 @@
 # Email Extractor
 
-A Python 3.13 library for filtering Outlook email, extracting attachments and
+A Python 3.12+ library for filtering Outlook email, extracting attachments and
 plain-text bodies, and extracting structured HTML tables from live mail or
 saved MSG files.
 
@@ -31,6 +31,32 @@ This package layout changes the import paths: old top-level imports such as
 
 Saved-MSG reading is Outlook-independent. Live Outlook access and saving use
 the Windows pywin32 adapter.
+
+## Latest Outlook message
+
+Use the lightweight search when only the newest email is needed. It orders
+filtered items by received time and reads no body or attachment data.
+
+```python
+from datetime import datetime
+from email_handler.providers import OutlookProvider
+
+provider = OutlookProvider()
+matches = provider.latest_messages(
+    folder="Inbox/Reports", subjects=["Sales", "Sales revised"],
+    date_from=datetime(2026, 11, 1), exact_match=True,
+)
+if len(matches) == 1:
+    provider.save_message_by_id(matches[0], "report.msg")
+```
+
+The optional local date and time bounds are inclusive. Exact subjects are
+case-sensitive. Partial subjects use case-insensitive substring matching.
+The optional sender is an SMTP address. An empty list means no matches.
+Two references indicate a tie for newest. Each reference holds entry ID,
+store ID and received time. Use extract_saved_attachment(archive, name, destination)
+to save a unique file from a native MSG with Outlook. It returns the count
+of matching names and writes only when that count is one.
 
 ## Table selection
 
@@ -114,7 +140,7 @@ frame = pd.DataFrame(table.rows, columns=table.columns)
 
 ## Preconditions and errors
 
-Live extraction and saving require records cached by `filter_emails` on the same
+Live extraction and save_message require records cached by `filter_emails` on the same
 provider. MSG paths must be existing regular `.msg` files. Saving requires an
 existing parent directory and refuses overwrites.
 
