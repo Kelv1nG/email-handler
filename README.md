@@ -50,8 +50,18 @@ if len(matches) == 1:
     provider.save_message_by_id(matches[0], "report.msg")
 ```
 
-The optional local date and time bounds are inclusive. Exact subjects are
-case-sensitive. Partial subjects use case-insensitive substring matching.
+With `exact_match=True`, each subject is a separate, case-sensitive alternative.
+Reply and forward prefixes count, including their spelling, order, spacing and
+punctuation. For example, `subjects=["Sales", "RE: Sales"]` matches either
+of those subjects and excludes `Re: Sales`, `RE: RE: Sales` and `Fwd: Sales`.
+`latest_messages()` ignores surrounding whitespace on the Outlook subject
+when comparing it and returns the original text.
+
+With `exact_match=False`, each alternative is a case-insensitive substring.
+`sales` finds all the examples above, while `Fwd: Sales` requires that whole
+substring. The same prefix rules apply to subject filters in `filter_emails()`.
+
+The optional local date and time bounds are inclusive.
 The optional sender is an SMTP address. An empty list means no matches.
 Two references indicate a tie for newest. Each reference holds entry ID,
 store ID, received time and the full original subject, even on partial matches.

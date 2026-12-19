@@ -1,6 +1,7 @@
-from datetime import datetime
-from types import SimpleNamespace
+import re
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,23 @@ class Items(list):
     def Sort(self, key, descending):
         assert key == "[ReceivedTime]"
         self.sort(key=lambda item: item.ReceivedTime, reverse=descending)
+
+
+class FilteringItems(Items):
+    """Simulate a store whose searchable subject can differ from item.Subject."""
+
+    def Restrict(self, query):
+        self.query = query
+        subjects = {
+            value.replace('""', '"')
+            for value in re.findall(r'\[Subject\] = "((?:[^"]|"")*)"', query)
+        }
+        return Items(
+            item
+            for item in self
+            if not subjects
+            or getattr(item, "indexed_subject", item.Subject) in subjects
+        )
 
 
 def mail(hour, subject, sender="sender@example.com"):
@@ -34,6 +52,94 @@ def provider(items):
     folder = SimpleNamespace(Items=items, StoreID="store")
     result.namespace = SimpleNamespace(GetDefaultFolder=lambda _: folder)
     return result
+
+
+@pytest.mark.parametrize("indexed_subject", ["Sales", "RE: Sales", "Fwd: RE: Sales"])
+def test_exact_search_finds_forward_regardless_of_indexed_prefixes(indexed_subject):
+    forward = mail(9, "Fwd: RE: Sales")
+    forward.indexed_subject = indexed_subject
+    items = FilteringItems([forward, mail(10, "Sales"), mail(9, "RE: Sales")])
+
+    matches = provider(items).latest_messages(
+        folder="Inbox", subjects=["Fwd: RE: Sales"]
+    )
+
+    assert [match.subject for match in matches] == ["Fwd: RE: Sales"]
+
+
+@pytest.mark.parametrize(
+    "declared, actual, expected",
+    [
+        ("Sales", "Sales", True),
+        ("Sales", "RE: Sales", False),
+        ("RE: Sales", "Sales", False),
+        ("RE: Sales", "RE: Sales", True),
+        ("RE: Sales", "Re: Sales", False),
+        ("RE: Sales", "RE: RE: Sales", False),
+        ("RE: Sales", "RE:Sales", False),
+        ("RE: Sales", "RE:  Sales", False),
+        ("FW: Sales", "Fwd: Sales", False),
+        ("Fwd: Sales", "Fwd: Sales", True),
+        ("FW: RE: Sales", "FW: RE: Sales", True),
+        ("FW: RE: Sales", "RE: FW: Sales", False),
+        ("FW: RE: Sales", "  FW: RE: Sales ", True),
+    ],
+)
+def test_latest_checks_the_original_subject(declared, actual, expected):
+    outlook = provider(Items([mail(9, actual)]))
+    exact = outlook.latest_messages(folder="Inbox", subjects=[declared])
+    assert [match.subject for match in exact] == ([actual] if expected else [])
+    partial = outlook.latest_messages(
+        folder="Inbox", subjects=["sales"], exact_match=False
+    )
+    assert [match.subject for match in partial] == [actual]
+
+
+def test_partial_search_requires_the_whole_substring_including_prefix():
+    items = Items([mail(11, "Sales"), mail(10, "FW: Sales"), mail(9, "RE: FWD: sales")])
+    matches = provider(items).latest_messages(
+        folder="Inbox", subjects=["Fwd: Sales"], exact_match=False
+    )
+    assert [match.subject for match in matches] == ["RE: FWD: sales"]
+
+
+def test_exact_alternatives_share_escaped_candidates_and_date_bounds():
+    subject = 'fw:Re:\tRE:Sales: "July"'
+    items = FilteringItems([mail(9, subject), mail(10, 'Sales: "July"')])
+    matches = provider(items).latest_messages(
+        folder="Inbox",
+        subjects=[subject, 'RE:Sales: "July"', "Fwd:"],
+        date_from=datetime(2026, 11, 1, 9, tzinfo=UTC),
+        date_to=datetime(2026, 11, 1, 10, tzinfo=UTC),
+    )
+    assert [match.subject for match in matches] == [subject]
+    assert items.query.startswith(
+        '([Subject] = "fw:Re:\tRE:Sales: ""July""" OR [Subject] = "Re:\tRE:Sales: ""July""" '
+        'OR [Subject] = "RE:Sales: ""July""" OR [Subject] = "Sales: ""July""" '
+        'OR [Subject] = "Fwd:") AND [ReceivedTime] >= '
+    )
+    assert " AND [ReceivedTime] < " in items.query
+
+
+def test_only_valid_prefixed_alternatives_can_tie_at_an_inclusive_bound():
+    items = Items(
+        [
+            mail(8, "RE: Sales"),
+            mail(9, "Sales"),
+            mail(9, "RE: Sales"),
+            mail(9, "RE: Sales", "other"),
+            mail(9, "Fwd: Sales"),
+            mail(10, "RE: Sales"),
+        ]
+    )
+    matches = provider(items).latest_messages(
+        folder="Inbox",
+        subjects=["RE: Sales", "Fwd: Sales"],
+        sender="SENDER@example.com",
+        date_from=datetime(2026, 11, 1, 9, tzinfo=UTC),
+        date_to=datetime(2026, 11, 1, 9, tzinfo=UTC),
+    )
+    assert [match.subject for match in matches] == ["RE: Sales", "Fwd: Sales"]
 
 
 def test_latest_applies_dates_to_all_subjects_and_skips_older_mail():

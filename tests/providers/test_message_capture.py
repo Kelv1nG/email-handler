@@ -10,7 +10,7 @@ from email_handler.providers.outlook import MessageReference, OutlookProvider
 
 def test_capture_reads_one_item_and_writes_only_requested_unique_files(tmp_path):
     provider = object.__new__(OutlookProvider)
-    ref = MessageReference("id", "store", datetime(2026, 7, 1), "Sales")
+    ref = MessageReference("id", "store", datetime(2026, 7, 1), "Fwd: RE: Sales")
     provider.namespace = Mock()
     files = [
         Mock(FileName=name)
@@ -19,7 +19,7 @@ def test_capture_reads_one_item_and_writes_only_requested_unique_files(tmp_path)
     files[0].SaveAsFile.side_effect = lambda path: Path(path).write_bytes(b"sales")
     files[4].SaveAsFile.side_effect = PermissionError("private")
     item = SimpleNamespace(
-        Subject="Sales",
+        Subject="Fwd: RE: Sales",
         SentOn=ref.received_time,
         SenderName="Finance",
         SenderEmailType="SMTP",
@@ -42,7 +42,7 @@ def test_capture_reads_one_item_and_writes_only_requested_unique_files(tmp_path)
     )
     provider.namespace.GetItemFromID.assert_called_once_with("id", "store")
     assert result["metadata"] == {
-        "subject": "Sales",
+        "subject": "Fwd: RE: Sales",
         "sender": {"name": "Finance", "email": "finance@example.com"},
         "sent_at": "2026-07-01T00:00:00",
         "to": [{"name": "Team", "email": "team@example.com"}],
