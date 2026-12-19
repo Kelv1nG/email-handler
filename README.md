@@ -163,3 +163,18 @@ or `ValueError`. Saving to a path that already exists raises `FileExistsError`.
 
 The snippets above focus on the relevant calls. See
 [examples/README.md](examples/README.md) for complete runnable commands.
+
+## Capture mail without exporting an MSG
+
+Pass a result from `OutlookProvider.latest_messages()` to
+`provider.capture_message_by_id(reference, directory, requested)`. For an existing
+MSG, call `email_handler.capture.capture_msg(path, directory, requested)` without
+starting Outlook. Supply a new, empty private directory and a list of filenames.
+
+Both return `metadata` and `errors`. Metadata contains the subject, sender,
+sent time, To recipients and the complete list of attachment filenames.
+The original HTML, when present, is written to `body.html`. A unique
+case-insensitive match is saved as `attachment-N` using its zero-based position
+in the metadata. Missing or ambiguous names produce no file. A failed write
+adds the attachment name to `errors` and leaves siblings usable. Treat captured
+HTML and files as untrusted. Discard the directory on capture failure.

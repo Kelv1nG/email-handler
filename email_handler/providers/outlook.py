@@ -708,6 +708,15 @@ class OutlookProvider:
         except Exception as exc:
             raise SenderLookupError("Cannot resolve sender SMTP address") from exc
 
+    def capture_message_by_id(
+        self, reference: MessageReference, directory: str | Path, requested: list[str]
+    ) -> dict:
+        """Read metadata, HTML and selected attachments from one Outlook item."""
+        from email_handler.capture import capture_outlook_item
+
+        item = self.namespace.GetItemFromID(reference.entry_id, reference.store_id)
+        return capture_outlook_item(item, directory, requested, self._smtp_address(item))
+
     def save_message_by_id(self, reference: MessageReference, save_path: str | Path) -> Path:
         """Save a lightweight search result, including from another provider session."""
         destination = self._msg_destination(save_path)
