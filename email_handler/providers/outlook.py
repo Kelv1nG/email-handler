@@ -1,5 +1,6 @@
 """Outlook email provider implementation."""
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -29,6 +30,7 @@ from email_handler.utils.dates import format_outlook_date
 # Reference: https://docs.microsoft.com/en-us/office/client-developer/outlook/pia/
 OL_MAIL_CLASS = 43  # olMail - represents a mail message item
 OL_MSG_UNICODE = 9  # olMSGUnicode - Outlook Unicode message format
+_SUBJECT_PREFIX = re.compile(r"(?:RE|FWD?):[ \t]*", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -385,37 +387,29 @@ class OutlookProvider:
         self, queries: list[SearchQuery]
     ) -> tuple[datetime | None, datetime | None]:
         """Return the widest date range covering all queries in a folder group."""
-        date_froms = [
-            f.date_from
+        dates = [
+            next((f for f in q.email_filters if isinstance(f, DateFilter)), None)
             for q in queries
-            for f in q.email_filters
-            if isinstance(f, DateFilter) and f.date_from is not None
         ]
-        date_tos = [
-            f.date_to
-            for q in queries
-            for f in q.email_filters
-            if isinstance(f, DateFilter) and f.date_to is not None
-        ]
-        return (min(date_froms) if date_froms else None, max(date_tos) if date_tos else None)
+        starts = [d.date_from for d in dates if d and d.date_from is not None]
+        ends = [d.date_to for d in dates if d and d.date_to is not None]
+        # A missing bound in any query leaves that side of the group open.
+        return (
+            min(starts) if starts and len(starts) == len(queries) else None,
+            max(ends) if ends and len(ends) == len(queries) else None,
+        )
 
     def _merge_keywords(
         self, queries: list[SearchQuery]
     ) -> tuple[list[str], bool]:
-        """Collect keywords and determine if all are exact match.
-
-        Returns:
-            Tuple of (keywords list, whether all queries use exact_match).
-        """
-        keywords = set()
-        all_exact_match = True
+        """Only restrict the folder by subject if every query requires equality."""
+        keywords = []
         for q in queries:
-            for f in q.email_filters:
-                if isinstance(f, KeywordFilter):
-                    keywords.update(f.keywords)
-                    if not f.exact_match:
-                        all_exact_match = False
-        return list(keywords), all_exact_match
+            subject = next((f for f in q.email_filters if isinstance(f, KeywordFilter)), None)
+            if subject is None or not subject.exact_match:
+                return [], False
+            keywords.extend(subject.keywords)
+        return keywords, True
 
     def _apply_query_filters(
         self, emails: list[EmailRecord], query: SearchQuery
@@ -606,7 +600,7 @@ class OutlookProvider:
     ) -> list[EmailRecord]:
         """Fetch mail items from a folder with server-side filtering.
 
-        Keywords and date range are applied by Outlook before fetching results.
+        Outlook narrows candidates by date and, for exact searches, subject.
 
         Args:
             folder_name: Outlook folder to search.
@@ -620,13 +614,16 @@ class OutlookProvider:
         """
         folder = self._get_folder(folder_name)
         messages = self._restricted_items(folder, keywords, exact_match, date_from, date_to)
+        exact_subjects = set(keywords) if exact_match and keywords else None
 
         results: list[EmailRecord] = []
         for message in messages:
-            if not self._is_mail_item(message):
+            if message.Class != OL_MAIL_CLASS:
                 continue
 
             subject: str = message.Subject or ""
+            if exact_subjects is not None and subject not in exact_subjects:
+                continue
             attachments = self._extract_attachments(message)
 
             email_record = EmailRecord(
@@ -732,22 +729,20 @@ class OutlookProvider:
         return len(matches)
 
     def _build_keyword_restriction(self, keywords: list[str]) -> str:
-        """Build Outlook restriction string for exact subject match (OR logic).
+        """Build a native equality filter for possible exact subject matches.
 
-        Note: Outlook's Restrict() does not support substring/contains matching.
-        This method is only valid for exact_match=True queries.
-        Substring matching must be done client-side in _apply_query_filters.
-
-        Args:
-            keywords: List of keywords for exact subject match.
-
-        Returns:
-            Outlook restriction string matching any keyword exactly.
+        Outlook can ignore reply or forward prefixes. Try the literal and
+        each nonempty suffix, but only compare item.Subject with the originals.
         """
-        if not keywords:
-            return ""
-        # Escape double quotes by doubling them
-        escaped = [kw.replace('"', '""') for kw in keywords]
+        candidates: dict[str, None] = {}
+        for subject in keywords:
+            candidates[subject] = None
+            while prefix := _SUBJECT_PREFIX.match(subject):
+                subject = subject[prefix.end() :]
+                if subject:
+                    candidates[subject] = None
+
+        escaped = [kw.replace('"', '""') for kw in candidates]
         conditions = [f'[Subject] = "{kw}"' for kw in escaped]
         return " OR ".join(conditions)
 
@@ -818,20 +813,6 @@ class OutlookProvider:
                 return inbox.Parent.Folders[folder_name]
             except Exception:
                 raise FolderNotFoundError(f"Outlook folder '{folder_name}' not found.") from e
-
-    def _is_mail_item(self, message: Any) -> bool:
-        """Check if message is a mail item (not meeting request, etc.).
-
-        Args:
-            message: Outlook message object.
-
-        Returns:
-            True if message is a mail item, False otherwise.
-        """
-        try:
-            return message.Class == OL_MAIL_CLASS
-        except Exception:
-            return False
 
     def _matches_keywords(
         self, subject: str, keywords: list[str], exact_match: bool
